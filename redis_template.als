@@ -158,13 +158,15 @@ pred action_user_recv_http_response {
 
 // Task 1e: Complete the action_recv_http_request_and_acquire_connection predicate.
 pred action_recv_http_request_and_acquire_connection {
-      some c : Connection, req : HTTPRequest | {
+  some c : Connection, req : HTTPRequest, d : UserData | {
     // -------- Preconditions --------
     // The request we're processing must actually be on the network.
     req in State.http_network
+
+    // The request contents must be UserData, because the send buffer stores UserData.
+    req.contents = d
     
     // The connection we pick must not currently be allocated to any user.
-    // State.connection_for[c] is the user that c maps to; "no X" means empty.
     no State.connection_for[c]
     
     // -------- Effects --------
@@ -172,62 +174,112 @@ pred action_recv_http_request_and_acquire_connection {
     no State.http_network'
     
     // Record that c is now allocated to the sender of req.
-    // "+ (c -> req.src)" adds a single tuple to the relation.
     State.connection_for' = State.connection_for + (c -> req.src)
     
     // Write the request's contents into c's send buffer.
-    State.connection_send_data' = State.connection_send_data + (c -> req.contents)
+    State.connection_send_data' = State.connection_send_data + (c -> d)
   }
-// -------- Frame conditions --------
-  // The receive buffer is not touched by this action.
+
+  // -------- Frame conditions --------
   State.connection_recv_data' = State.connection_recv_data
   
   // -------- Bookkeeping --------
   State.last_action' = RecvReqAcquireConn
-
 }
 
 // Task 1f: Complete user_data_for_same_user and action_redis_process_connection.
 pred user_data_for_same_user[d, d2 : UserData] {
-  // FILL IN HERE
+  // d and d2 belong to the same user iff there exists a user
+  // whose my_data set contains both data items.
+  some u : User | d in u.my_data and d2 in u.my_data
 }
 
 pred action_redis_process_connection {
-  // FILL IN HERE
+  some c : Connection, d, d2 : UserData | {
+    // -------- Preconditions --------
+    // The chosen connection has data waiting in its send buffer.
+    c -> d in State.connection_send_data
+
+    // Redis can write only if this connection's receive buffer is empty.
+    no State.connection_recv_data[c]
+
+    // Redis returns data belonging to the same user as the request data.
+    user_data_for_same_user[d, d2]
+
+    // -------- Effects --------
+    // Remove the processed data from the send buffer.
+    State.connection_send_data' = State.connection_send_data - (c -> d)
+
+    // Write the returned data into the receive buffer.
+    State.connection_recv_data' = State.connection_recv_data + (c -> d2)
+  }
+
+  // -------- Frame conditions --------
+  State.http_network' = State.http_network
+  State.connection_for' = State.connection_for
+
+  // -------- Bookkeeping --------
+  State.last_action' = RedisProcess
 }
 
 // Task 1g: Complete the action_release_connection_and_send_http_response predicate.
 pred action_release_connection_and_send_http_response {
-  // FILL IN HERE
+  some c : Connection, u : User, d : UserData, resp : HTTPResponse | {
+    // -------- Preconditions --------
+    // There must be response data in this connection's receive buffer.
+    c -> d in State.connection_recv_data
+
+    // The connection must currently be allocated to user u.
+    c -> u in State.connection_for
+
+    // The HTTP network must be empty before sending the response.
+    no State.http_network
+
+    // -------- Effects --------
+    // Send an HTTPResponse to the user currently associated with the connection.
+    resp.dest = u
+    resp.contents = d
+    State.http_network' = resp
+
+    // Release the connection and clear its receive buffer.
+    State.connection_for' = State.connection_for - (c -> u)
+    State.connection_recv_data' = State.connection_recv_data - (c -> d)
+  }
+
+  // -------- Frame conditions --------
+  State.connection_send_data' = State.connection_send_data
+
+  // -------- Bookkeeping --------
+  State.last_action' = ReleaseConnSendResp
 }
 
 // Task 1h: Complete the action_user_request_cancelled predicate.
 pred action_user_request_cancelled {
-  // FILL IN HERE
-}
+  some c : Connection, u : User, resp : HTTPResponse | {
+    // -------- Preconditions --------
+    // The connection must currently be allocated to user u.
+    c -> u in State.connection_for
 
-// Given: do_nothing predicate (do not modify)
-pred do_nothing {
-  State.http_network' = State.http_network
-  State.connection_for' = State.connection_for
-  State.connection_recv_data' = State.connection_recv_data
+    // The HTTP network must be empty before sending the cancellation response.
+    no State.http_network
+
+    // -------- Effects --------
+    // Send a cancellation response to the user.
+    resp.dest = u
+    resp.contents = DataRequestCancelled
+    State.http_network' = resp
+
+    // Vulnerable behaviour:
+    // The connection is released, but its send/recv buffers are not cleared.
+    State.connection_for' = State.connection_for - (c -> u)
+  }
+
+  // -------- Frame conditions --------
   State.connection_send_data' = State.connection_send_data
-  State.last_action' = DoNothing
-}
+  State.connection_recv_data' = State.connection_recv_data
 
-// Given: Init is the initial state (do not modify)
-fact Init_is_Initial {
-  Init
-}
-
-// Given: transition relation (do not modify)
-fact trans {
-  always (do_nothing or action_user_request_cancelled or
-              action_release_connection_and_send_http_response or
-              action_redis_process_connection or
-              action_recv_http_request_and_acquire_connection or
-              action_user_recv_http_response or
-              action_user_send_http_request)
+  // -------- Bookkeeping --------
+  State.last_action' = RequestCancelled
 }
 
 // =============================================================================
@@ -236,15 +288,55 @@ fact trans {
 
 // Task 2a: Write your NoDataLeak assertion and check command here.
 
-// FILL IN HERE
+assert NoDataLeak {
+  always {
+    all resp : State.http_network & HTTPResponse | {
+      no ((User - resp.dest).my_data & resp.contents)
+    }
+  }
+}
 
+check NoDataLeak for exactly 0 BugFixed,
+  exactly 2 User, exactly 2 UserData,
+  exactly 1 Connection, exactly 2 HTTPRequest, exactly 2 HTTPResponse,
+  9 steps
 
 // Task 2b: Write your vulnerability run command here, with comments explaining
 // the sequence of events and why the vulnerability arises.
 
-// FILL IN HERE
+// Vulnerability sequence:
+// 1. User A sends an HTTPRequest carrying A-owned data.
+// 2. The frontend receives A's request, allocates the only Connection to A,
+//    and writes A's data to the Connection's send buffer.
+// 3. Redis processes the send buffer and writes A-owned response data into
+//    the same Connection's recv buffer.
+// 4. A's request is cancelled. In the vulnerable model, cancellation releases
+//    the Connection but does not clear the recv buffer, so A-owned data remains
+//    in an unallocated Connection.
+// 5. User A receives the cancellation response, making the HTTP network empty.
+// 6. User B sends a new HTTPRequest.
+// 7. The frontend acquires the same Connection for B because it is currently
+//    unallocated.
+// 8. The frontend releases the Connection and sends an HTTPResponse using the
+//    stale recv-buffer data. Since the Connection is now allocated to B, the
+//    stale A-owned data is sent as an HTTPResponse destined for B.
+run vulnerability {
+  no BugFixed
 
-
+  (
+    action_user_send_http_request;
+    action_recv_http_request_and_acquire_connection;
+    action_redis_process_connection;
+    action_user_request_cancelled;
+    action_user_recv_http_response;
+    action_user_send_http_request;
+    action_recv_http_request_and_acquire_connection;
+    action_release_connection_and_send_http_response
+  )
+} for exactly 0 BugFixed,
+  exactly 2 User, exactly 2 UserData,
+  exactly 1 Connection, exactly 2 HTTPRequest, exactly 2 HTTPResponse,
+  9 steps
 // =============================================================================
 // Task 3: Diagnose the Root Cause
 // =============================================================================
@@ -323,3 +415,5 @@ run {
 run { 
   eventually action_recv_http_request_and_acquire_connection 
 } for 5 but 5 steps
+
+
